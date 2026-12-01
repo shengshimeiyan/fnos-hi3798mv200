@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * DTS File for Huawei EC6109-U/M STB (Hi3798MV200, 1 GiB DDR3, 4 GiB eMMC).
+ * Derived from the Hi3798MV200 HC2910 board DTS by the histb-mainline project.
+ */
+
+/dts-v1/;
+
+#include "hi3798mv200.dtsi"
+
+/ {
+	model = "Huawei EC6109-U/M STB";
+	compatible = "huawei,ec6109u", "hisilicon,hi3798mv200";
+
+	aliases {
+		serial0 = &uart0;
+		mmc0 = &emmc;
+		ethernet0 = &femac;
+		usb0 = &ehci;
+		usb1 = &dwc3;
+	};
+
+	/*
+	 * bootargs 必须写在这里。
+	 *
+	 * vendor U-Boot 通过 ATAGS 传 bootargs，但 relocate stub 的
+	 * relocate(offset, fdt) 只把 DTB 搬到 text_offset 下方，
+	 * 并不会把 ATAGS 里的 bootargs 合进 DTB；而本工程已让 stub
+	 * 强制使用镜像内追加的 DTB（忽略 U-Boot 的 fdt）。
+	 * 结果内核拿不到任何 cmdline：root=/ 丢失无法挂载根文件系统，
+	 * console= 丢失退回 tty0，initcall_debug 也不生效。
+	 * 因此把完整 cmdline 内嵌于此。
+	 */
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "model=mv200 console=ttyAMA0,115200 earlycon=pl011,0xf8b00000,115200n8 root=PARTUUID=a2b8cd4b-02 rootfstype=btrfs rootwait clk_ignore_unused systemd.unified_cgroup_hierarchy=0 blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),40M(kernel),64M(busybox),512M(backup),-(ubuntu) mem=1G mmz=ddr,0,0,256M vmalloc=500M ip=192.168.1.6::192.168.1.1:255.255.255.0::eth0:off";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0x40000000>; /* 1 GiB DDR3 */
+	};
+};
+
+&combphy {
+	status = "okay";
+};
+
+&ehci {
+	status = "okay";
+	/*
+	 * dtsi 只列了 BUS / 12M / 48M 三个时钟，漏掉了 PHY 必须的
+	 * HST_PHY(60M) 与 UTMI0/UTMI1(60M)。UTMI 时钟被门控时，
+	 * PHY 只能做模拟层检测、无法收发数据，表现为：
+	 *   usb 3-1: new high-speed USB device number 4 using ehci-platform
+	 *   usb 3-1: device descriptor read/64, error -110
+	 *   usb 3-1: device not accepting address 4, error -110
+	 * ehci_platform 最多取 4 个时钟（EHCI_MAX_CLKS），故取
+	 * BUS + 48M + UTMI0 + UTMI1。
+	 */
+	clocks = <&crg HI3798MV200_USB2_BUS_CLK>,
+		 <&crg HI3798MV200_USB2_48M_CLK>,
+		 <&crg HI3798MV200_USB2_UTMI0_CLK>,
+		 <&crg HI3798MV200_USB2_UTMI1_CLK>;
+	clock-names = "bus", "48m", "utmi0", "utmi1";
+};
+
+&emmc {
+	fifo-depth = <256>;
+	clock-frequency = <50000000>;
+	max-frequency = <50000000>;
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	/*
+	 * 只用 52MHz 高速 SDR 模式。
+	 *
+	 * DDR52 与 HS200 在本板上都不可靠：
+	 *   - mmc_select_hs200 直接失败（error -74）
+	 *   - DDR52 下出现 "Data timeout, state 2/3" 与 mmcblk0 I/O error
+	 * 两者都依赖 dtsi 里的 clk-phase 采样/驱动相位（DDR52 是 90/90 度），
+	 * 该相位显然不适配这块板子的走线。对 NAS 来说数据可靠性优先于带宽，
+	 * 故退回单数据率高速模式。
+	 */
+	non-removable;
+	status = "okay";
+};
+
+/*
+ * 以太网：板上 RJ45 接 femac@0x9c30000（原厂 DTB 叫 hieth，带内部 PHY）。
+ *
+ * 关键是 PHY 的 MDIO 地址：主线 dtsi 默认 fephy = ethernet-phy@1（地址 1），
+ * 但原厂 DTB 的 hieth_phy@0 是 reg = <2>（地址 2）。
+ * 写法照搬同 SoC 真机验证过的 hi3798mv200h-skyworth-stb.dts：
+ * 直接改 &fephy 的 reg，而不是另造 PHY 节点。
+ */
+&fephy {
+	reg = <2>;
+};
+
+&femac {
+	status = "okay";
+	/* 内置百兆 PHY 的 LDO 与 MDIO 地址寄存器在 perictrl 里，
+	 * 驱动需要它才能把 PHY 初始化起来。 */
+	hisilicon,perictrl = <&perictrl>;
+	/* 与 U-Boot ethaddr 一致，避免每次启动随机 MAC，
+	 * 也让路由器的 DHCP 租约保持稳定。 */
+	local-mac-address = [00 11 22 33 44 55];
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+&gpio1 {
+	status = "okay";
+};
+
+&gpio2 {
+	status = "okay";
+};
+
+&gpio3 {
+	status = "okay";
+};
+
+&gpio4 {
+	status = "okay";
+};
+
+&gpio6 {
+	status = "okay";
+};
+
+&gpio7 {
+	status = "okay";
+};
+
+&gpio8 {
+	status = "okay";
+};
+
+&gpio9 {
+	status = "okay";
+};
+
+&ohci {
+	status = "okay";
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&usb2_phy1 {
+	status = "okay";
+	/* hataketsu 在真机上验证过的写法：0x1000 窗口 + 两条复位，
+	 * 两个端口各有可映射的 reg，EHCI 与 OHCI 同时引用它们。 */
+	reg = <0x9865000 0x1000>;
+	#address-cells = <1>;
+	#size-cells = <1>;
+	ranges = <0x0 0x9865000 0x1000>;
+	resets = <&crg 0xbc 4>, <&crg 0xbc 15>;
+	/*
+	 * vendor bootloader 只为这个 PHY 窗口（0xf9865xxx）播放那套
+	 * 6 寄存器初始化序列；xHCI 配套的 usb2_phy2（0x9960000）从不碰。
+	 * 对 phy2 也执行会把共享的电源/复位域搞坏，导致 EHCI/OHCI
+	 * probe 完成后立刻锁死 CPU。
+	 */
+	hisilicon,mv200-setup;
+};
+
+&usb2_phy2 {
+	status = "okay";
+};
+
+&wdg0 {
+	status = "okay";
+};
+
+&xhci {
+	status = "okay";
+	/* OTG 角色寄存器在 perictrl 里（偏移 0x12c）。
+	 * 只有处于 host 模式时端口才供电，U 盘才能被识别。 */
+	hisilicon,perictrl = <&perictrl>;
+};
+
+/*
+ * 定时器：强制使用物理定时器，绕过不可用的虚拟定时器。
+ *
+ * 现象：各 CPU 收不到 tick，RCU 停摆、watchdog 报 hard LOCKUP：
+ *   rcu: Possible timer handling issue on cpu=N
+ *   watchdog: Watchdog detected hard LOCKUP on cpu N
+ *
+ * 原因链：
+ *   1. vendor BL31 以 EL1 启动内核（串口 bl33_ep->spsr = 0x3C5），
+ *      is_hyp_mode_available() 为 false；
+ *   2. arch_timer_select_ppi() 因此返回 ARCH_TIMER_VIRT_PPI（虚拟定时器）；
+ *   3. 但 BL31 没有为 EL1 配置 CNTHCTL_EL2/CNTVOFF 来转发虚拟定时器中断，
+ *      于是 PPI 27 永远不来，tick 停摆。
+ *
+ * 解法：内核在 DT 带 interrupt-names 时按名字取中断
+ *   （drivers/clocksource/arm_arch_timer.c: of_irq_get_byname）。
+ *   这里只给 sec-phys / phys / hyp-phys，故意不给 "virt"，
+ *   使 arch_timer_ppi[ARCH_TIMER_VIRT_PPI] 保持 0，
+ *   arch_timer_select_ppi() 便回退到 ARCH_TIMER_PHYS_NONSECURE_PPI，
+ *   即 EL1 非安全物理定时器，由 BL31 正常转发。
+ *
+ * 注意：不能简单删掉中断项。内核在无 interrupt-names 时按位置索引
+ * 读取 of_irq_get(np, i)，删掉第 3 项会让原第 4 项顶上来占据 virt 位置。
+ */
+&timer {
+	interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_LOW)>,
+		     <GIC_PPI 14 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_LOW)>,
+		     <GIC_PPI 10 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_LOW)>;
+	interrupt-names = "sec-phys", "phys", "hyp-phys";
+};
+/*
+ * TF 卡槽（vendor DTB 别名 sd = /soc/himciv200.SD@0xf9820000 -> sd0）。
+ * 保守配置：只用 52MHz 高速 SDR、4 位总线。
+ * eMMC 的经历说明 UHS/DDR 模式在本板的 clk-phase 下不可靠
+ * （DDR52 会持续 Data timeout），因此这里不启用 sd-uhs-*。
+ */
+&sd0 {
+	fifo-depth = <256>;
+	clock-frequency = <50000000>;
+	max-frequency = <50000000>;
+	bus-width = <4>;
+	cap-sd-highspeed;
+	no-1-8-v;
+	/*
+	 * 卡槽没有写保护开关。不加 disable-wp 时 dw_mci_get_ro() 会退回
+	 * 去读控制器 WRTPRT 寄存器的 bit0，该寄存器在本 SoC 上未接、
+	 * 读回 1，导致每张卡都被判成只读：
+	 *   mmcblk1: mmc1:0002 00000 972 MiB (ro)
+	 * disable-wp 让 core 置 MMC_CAP2_NO_WRITE_PROTECT，
+	 * mmc_sd_get_ro() 直接返回 0（drivers/mmc/core/sd.c:932）。
+	 */
+	disable-wp;
+	status = "okay";
+};
+
+&usb2_phy1_port0 {
+	reg = <0x0 0x400>;
+};
+
+&usb2_phy1_port1 {
+	reg = <0x400 0x400>;
+};
+
+/*
+ * 显示输出保持 disabled。两层原因：
+ * 1. VDP 寄存器窗口对本内核只读不写（TrustZone 门控，见
+ *    known_good/rootfs-changes.md 第 13 节），画面出不来；
+ * 2. 更严重的是：中断 ack 写不进 VO_MSKINTSTA，挂起位永远清不掉，
+ *    VDP 每秒产生几千次"unexpected status"中断（01/10/20/04/40 循环，
+ *    rate-limit 合并 1491 次回调实测），长时间网络传输时 CPU 被中断
+ *    风暴拖死，整机失联（需断电恢复）。不 probe 就没有 IRQ，风暴消失。
+ * HDMI 发送器跟着 VDP 一起关：它的下游没有数据源，开着只会白费。
+ */
+&vdp {
+	status = "disabled";
+};
+
+&hdmi {
+	status = "disabled";
+};
+
+/*
+ * 硬件视频解码：V4L2 stateless 接口，v5 后端对应 HiVDHV5R6C02（hi3798mv200h）。
+ * dtsi 里节点完整（reg 0x8c30000、中断 SPI 95、无需时钟/复位），只差 enable。
+ */
+/*
+ * 硬件解码节点保持 disabled：驱动能加载、CRG30 也按厂商定义正确配置了
+ * （开 vdh_cken/vdhdsp_cken、清三个 srst_req），但 VDH 块的寄存器窗口
+ * 对本内核始终读回 0、写入被丢弃，probe 必然超时。详见
+ * known_good/rootfs-changes.md 第 14 节。打开它会每次启动白报一个错误。
+ */
+&vdec {
+	status = "disabled";
+};
