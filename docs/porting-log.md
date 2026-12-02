@@ -578,3 +578,23 @@ users 表 1 个正式用户 ✅ → 浏览器成功进入 fnOS 主界面
   token 在 onOpen 之后通过 RPC 消息交换。
 - 树莓派式故障排除法：`ss -xlpn` 看 socket 的 `users:(("进程名",pid,fd))`
   是判断「谁在监听哪个 socket」的最快手段。
+
+## 18. 收尾：清理失败服务（最终状态）
+
+fnOS 跑通后，`systemctl --failed` 有 7 个历史失败单元，全部清理：
+
+```
+systemctl reset-failed docker docker.socket exim4 led-set nmbd set_gpio-init zramswap
+systemctl disable docker docker.socket exim4     # 1GB 内存跑不动 Docker
+systemctl mask led-set set_gpio-init nmbd zramswap  # 原厂 LED/GPIO + 旧 zram 服务
+```
+
+结果：失败单元 7 → 0。zram（512MB）由 zram-setup.service 正常工作，
+不受 zramswap.service 被 mask 影响。
+
+最终验证（2026-12-02，运行 11+ 小时）：
+```
+Web: HTTP 200 / 核心服务全 active / 失败单元 0
+内存 975MB(536MB 可用) / swap 4GB 文件 + 512MB zram
+TF 卡 rootfs 29G(用 9.4G) / 网络 end0=192.168.1.6
+```
