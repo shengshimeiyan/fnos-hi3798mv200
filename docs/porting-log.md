@@ -159,6 +159,13 @@ WiFi 网卡插 USB2 口（高速，走 EHCI）。这样 OHCI 不被使用，问�
 
 ## 10. USB2 热插拔：已用 udev 规则修复（不改内核）
 
+> **⚠️ 本节根因判断已被第 19 节修正，请先读第 19 节。**
+> 4.4 原厂内核下根 hub 同样处于 `auto/suspended`，热插拔却 15/15 全成功，
+> 证明「根 hub 被 runtime PM 挂起」**不是根因**。本节的 udev 规则最多只
+> 缓解了「插入后完全无 dmesg 事件」这一表征；7.4 下真正的枚举失败
+> （`error -71` / `unable to enumerate`）它并不能解决，问题在 PHY 初始化
+> 序列或 EHCI 的 UTMI 时钟门控。本节其余内容作为排查记录保留。
+
 ### 症状
 开机后往 USB2 口（EHCI/OHCI）插入设备，端口状态一直 `not attached`，
 dmesg 无任何事件，必须 unbind/bind 控制器才认出来。xHCI 口热插拔正常。
@@ -598,3 +605,105 @@ Web: HTTP 200 / 核心服务全 active / 失败单元 0
 内存 975MB(536MB 可用) / swap 4GB 文件 + 512MB zram
 TF 卡 rootfs 29G(用 9.4G) / 网络 end0=192.168.1.6
 ```
+
+## 19. USB 识别不稳的定位：硬件无问题，故障在 7.4 主线内核
+
+### 背景
+fnOS（7.4.0-rc4 主线内核）下，U 盘插入两个物理口都**时好时坏**：
+有时完全无 dmesg 事件，有时报 `device descriptor read/64, error -71` →
+`unable to enumerate USB device`。第 10 节那条 udev 规则只解决了
+"根 hub 挂起导致无事件"这一层，并未解决枚举失败。
+
+为区分**硬件**与**驱动**，把盒子恢复成 Debian 11 + 4.4.35 原厂 BSP
+（`4.4.35_ecoo_82082668`），用同一块 U 盘做对照压测。
+
+### 压测方法
+在盒子上部署 `/usr/local/bin/usb-monitor.sh` + `usb-monitor.service`：
+0.25 秒轮询 sysfs 设备集合，只在变化时记录端口/控制器/根 hub 电源状态/
+块设备/错误计数。**不依赖 dmesg**，原因见下面"重要发现"。
+
+### 实测结果：4.4 原厂内核 15/15 全成功
+
+```
+插入枚举尝试   : 15
+成功挂载 sdX   : 15
+拔出 disconnect: 15
+错误行         : 0
+成功率         : 15/15 = 100.0%
+
+端口 1-1 (EHCI/USB2口) : 7 次
+端口 3-1 (xHCI/USB3口)  : 8 次
+```
+
+每次枚举稳定在约 1.1 秒内完成：
+
+    usb 1-1: new high-speed USB device number 4 using ehci-platform
+    usb-storage 1-1:1.0: USB Mass Storage device detected
+    scsi 1:0:0:0: Direct-Access  USB2.0  2.30 PQ: 0 ANSI: 2
+    sd 1:0:0:0: [sdb] 4096000 512-byte logical blocks: (2.10 GB/1.95 GiB)
+    sd 1:0:0:0: [sdb] Attached SCSI removable disk
+
+全程 **零** `error -71` / `error -110` / `unable to enumerate` / 过流告警。
+
+### 对照结论
+
+| 项目 | 4.4 原厂内核 | 7.4 主线内核 |
+|---|---|---|
+| 枚举成功率 | **15/15 (100%)** | 频繁失败 |
+| `error -71` | **0** | 反复出现 |
+| `unable to enumerate` | **0** | 有 |
+| USB2 口热插拔 | **原生正常** | 需 udev 规则且仍不稳 |
+
+同一块 U 盘、同一台盒子、两个物理口都覆盖。**硬件（USB 口、U 盘、供电）
+本身没有问题，故障完全在 7.4 主线内核的 USB 驱动栈。**
+
+### 修正第 10 节的根因判断（重要）
+
+第 10 节把"根 hub 被 runtime PM 挂起"列为根因，**这个判断不完整**。
+4.4 下根 hub 同样处于挂起态：
+
+    usb1=auto/active      ← EHCI，有设备所以 active
+    usb2=auto/suspended   ← OHCI
+    usb3=auto/suspended   ← xHCI
+    usb4=auto/suspended   ← xHCI
+
+热插拔却 100% 正常。**所以根 hub 挂起不是根因**，7.4 的问题在更下层，
+最可能是 `hisi_inno_phy` 的初始化序列或 EHCI 的 UTMI 时钟门控
+（对应 DTS 里 `utmi0`/`utmi1` 那段，dtsi 原本只列了 BUS/12M/48M）。
+第 10 节那条 udev 规则最多只是缓解了"无事件"这一表征。
+
+### 重要发现：本板 dmesg ring buffer 会被用户态崩溃冲掉
+
+排查中发现 4.4 下 dmesg 只有 564 行，早期所有 USB 枚举日志**已被冲掉**，
+开头是一段重复刷屏的用户态崩溃 dump：
+
+    ls[1808]: syscall 291
+    CPU: 0 PID: 1808 Comm: ls Not tainted 4.4.35_ecoo_82082668 #1
+    Hardware name: Hi3798Mv200 (DT)
+
+这解释了**为什么 USB 故障一直很难定位**——一旦出问题，日志早就没了。
+因此取证必须走 sysfs（端口寄存器、连接状态是权威且实时的），
+不能只依赖 dmesg。
+
+### 监控脚本的已知缺陷（勿误读）
+
+sysfs 快照在"设备集合刚变化"那一刻读到的可能是**枚举中途的瞬态**：
+日志里出现过 `ID=1221:  Mbps`（字段为空）、块设备为空的记录，
+但内核记录证明它们**全部成功**。
+
+**判据优先级：`sd X:0:0:0: [sdX] Attached SCSI removable disk` 才是权威**，
+sysfs 快照只能作辅助。后续改进方向：以 dmesg 的 Attached 行或
+`/sys/block/sdX` 出现为成功判据，而非瞬时的 `/sys/bus/usb/devices` 快照。
+
+### 附：压测脚本
+
+`usb-monitor.sh` 已在设备上，可复用：
+
+    /usr/local/bin/usb-monitor.sh --snapshot   # 立刻记录一次快照
+    /usr/local/bin/usb-monitor.sh --stats      # 只看根hub状态与错误计数
+    systemctl status usb-monitor               # 常驻监控状态
+    /var/log/usb-monitor.log                   # 事件日志
+
+注意脚本的控制器匹配用 `*f98a0000*` / `*f9890000*` / `*f9880000*`
+（不带 `.usb` 后缀），以同时兼容 4.4 的 `f9890000.ehci` 命名与
+7.4 的 `f9890000.usb` 命名。
