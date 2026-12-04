@@ -27,7 +27,7 @@
 
 前端判断「要不要显示初始化向导」只调 **一个** 接口：
 
-```http
+```bash
 GET /sac/rpcproxy/v1/new-user-guide/status
 ```
 
@@ -52,7 +52,7 @@ nginx 返回 502
 
 另一条**独立**的故障链：
 
-```text
+```bash
 trim_main 启动
   ↓  向 sysinfo_service 取系统语言配置
   ↓  拿不到 → 无限重试
@@ -90,7 +90,7 @@ journalctl -u trim_sac -n 30 --no-pager -o cat | tail -30
 
 **典型输出（就是本次的原因）：**
 
-```text
+```bash
 panic: ApplyPermission for '[com.trim.main com.trim.sysinfo com.trim.imagesrv
        com.trim.filestor com.trim.network]' error,
        not all services ready, request:5, received:4
@@ -100,13 +100,13 @@ panic: ApplyPermission for '[com.trim.main com.trim.sysinfo com.trim.imagesrv
 
 ### 3. 看 trim_main 有没有卡在语言配置
 
-```text
+```bash
 tail -30 /usr/trim/logs/trim.log
 ```
 
 **典型输出：**
 
-```text
+```bash
 [E]failed to get system lang conf: Couldn't connect to server, trys: 0
 [E]failed to get system lang conf: Couldn't connect to server, trys: 1
 ...
@@ -120,7 +120,7 @@ tail -30 /usr/trim/logs/trim.log
 `curl http://IP:5666/websocket` 返回 **502 是正常的**——因为缺 `Upgrade` 头，nginx 拒绝代理。
 要测必须带握手头：
 
-```python
+```bash
 import socket, base64, os
 s = socket.create_connection(('<IP>', 5666), timeout=5)
 key = base64.b64encode(os.urandom(16)).decode()
@@ -135,7 +135,7 @@ print(s.recv(1024).decode().split('\r\n')[0])
 
 握手成功后发一条消息验证后端：
 
-```json
+```text
 {"req":"getSI","reqid":"1","si":""}
 ```
 
@@ -220,7 +220,7 @@ userdel -r <用户名> 2>/dev/null
 
 ### 绝对不能禁用（禁了 → 502 / 无初始化向导 / WebSocket 挂）
 
-```text
+```bash
 trim_main          trim_nginx         trim_http_cgi      trim_tfa
 trim_init          trim_connect       trim_sac           trim_app_center
 trim_license       trim_diskpowerd    trim_file_monitor  trim_upload
@@ -233,7 +233,7 @@ postgresql@15-main
 
 ### 可以安全禁用（不在依赖链上，且吃内存）
 
-```text
+```bash
 docker  docker.socket  containerd
 mediasrv  ai_manager  face_det  img2vec  auto_thumbnailer
 dlcenter  backup_service  cloud_storage_dav  dsmgr
@@ -245,7 +245,7 @@ dpdk
 
 **或者直接跑脚本**（幂等，会补启用并校验）：
 
-```text
+```bash
 sudo ./scripts/config_tf_rootfs.sh
 ```
 
@@ -284,7 +284,7 @@ systemctl reset-failed
 
 **下次的顺序应该是：**
 
-```text
+```bash
 1. curl /sac/... → 502 还是 401？（30 秒定性）
 2. 502 → journalctl -u trim_sac 看 request:N, received:M
 3. 按缺的服务名 systemctl enable --now
@@ -297,7 +297,7 @@ systemctl reset-failed
 
 `getty@ttyAMA0` 能显示登录提示、能回显输入的字符，但**命令输出不会回传**：
 
-```text
+```bash
 root
 Password:
 （登录成功，但 echo hello 只看到回显 "echo hello"，看不到 "hello"）
@@ -311,7 +311,7 @@ Password:
 
 临时改密码（需要把 TF 卡插到另一台 Linux 机器上）：
 
-```python
+```bash
 mount /dev/mmcblk0p2 /mnt/tf
 cp /mnt/tf/etc/shadow /mnt/tf/etc/shadow.bak
 HASH=$(openssl passwd -6 -salt tmpsalt '临时密码')
@@ -371,7 +371,7 @@ free -m | head -2
 
 ### 当前配置
 
-```text
+```bash
 root 密码 : 已锁定（/etc/shadow 里 hash 前缀为 `!`，无法密码登录）
 管理员账号: admin（uid=1000，属于 Administrators + Users 组）
 admin 权限: sudo (ALL:ALL) ALL —— 可在面板、SSH、串口里 `sudo -i` 拿 root shell
@@ -470,7 +470,7 @@ free -m                      # Swap 只有 TF 卡的 4G，没有 zram
 
 仓库里已经准备好两个文件：
 
-```text
+```bash
 scripts/zram-setup                    # /usr/local/sbin/zram-setup
 scripts/systemd/zram-setup.service    # /etc/systemd/system/zram-setup.service
 ```
@@ -538,3 +538,181 @@ TF 卡上已经有 4 GB swap 分区（`/dev/mmcblk1p3`），系统不会 OOM。
 但**TF 卡 swap 走 SD 卡 I/O，延迟高、还磨损卡**；zram 在内存里压缩，
 速度快一个数量级，而且优先级设成 100 会优先被使用，
 实际能把 TF 卡 swap 的写入量压到接近零。
+
+---
+
+## 十三、升级到 fnOS 1.2.x（从 1.1.31 手动替换 /usr/trim）
+
+2026-12-05 实战记录。官方 ARM 列表里与 Hi3798MV200 最接近的是 **斐讯 Phicomm N1**
+（4× Cortex-A53 + Mali-450 + USB2，和本板完全一致；OES Plus 是 A55 + Mali-G31，差得远）。
+
+面板提示的 `1.2.1202` 是 **x86 分支**版本号，ARM 分支最新是 **1.2.1011**。
+所以不要点面板更新，直接用官方 N1 镜像升级。
+
+### 设备标识
+
+```text
+N1      : boot_board = phicomm-n1      boot_brand=amlogic boot_family=aml
+                                    boot_mode=uboot platform=arm edition=Mainland-PE
+OES Plus: boot_board = onethingcloud-oes-plus   （其余 5 个字段相同）
+```
+
+只有 `boot_board` 不同。改法：
+
+```bash
+cp -a /etc/device_info /vol1/backup/device_info.bak
+printf "phicomm-n1" > /etc/device_info/boot_board
+systemctl restart trim_main
+```
+
+### 升级步骤
+
+```bash
+# 1. 取官方 N1 镜像（本地或官网下载）
+#    fnnas_1.2.1011_phicomm-n1.img
+sudo losetup -fP fnos_1.2.1011_phicomm-n1.img
+sudo mount -o ro /dev/loopXp2 /mnt/n1root
+
+# 2. ⚠️ 必须带 --delete，否则 www 里残留旧文件会导致 nginx 起不来
+sudo rsync -aHAX --numeric-ids --delete \
+     /mnt/n1root/usr/trim/ /mnt/tf/usr/trim.new/
+
+# 3. 切换
+sudo mv /mnt/tf/usr/trim /mnt/tf/usr/trim.old
+sudo mv /mnt/tf/usr/trim.new /mnt/tf/usr/trim
+
+# 4. 补 1.2 新增的 systemd 单元（在 N1 镜像 /etc/systemd/system 里）
+for u in extdev_service trim_open_gateway updatemgr ipblocker \
+         maligpu-fw-symlink trim_nic_name_consistency getty-fb-hotplug; do
+    sudo cp /mnt/n1root/etc/systemd/system/$u.service /mnt/tf/etc/systemd/system/
+done
+sudo cp /mnt/n1root/etc/systemd/system/network_service.service /mnt/tf/etc/systemd/system/
+# 只启用 N1 官方默认启用的三个
+for u in extdev_service trim_open_gateway updatemgr; do
+    sudo ln -sf /etc/systemd/system/$u.service \
+         /mnt/tf/etc/systemd/system/multi-user.target.wants/$u.service
+done
+
+# 5. 更新横幅版本（否则串口还显示旧版本号）
+sudo sed -i 's/fnOS v1\.1\.31/fnOS v1.2.1011/' /mnt/tf/etc/issue
+```
+
+### ⚠️ 升级后会遇到的四个坑（按发生顺序）
+
+### 坑 1：`rsync` 不加 `--delete` → nginx 永远起不来
+
+```text
+现象：trim_nginx 卡在 activating，5666 无响应
+原因：/usr/trim/www 残留 1.1.31 旧文件（964 个 vs 应有 1405 个）
+      nginx 的 ngx_http_trim_recover 模块发现不一致 →
+      尝试用 /usr/trim/share/.restore/www.zip 恢复 →
+      但那个 zip 里的语言包是加密的，unzip 拿不到密码全部跳过 →
+      恢复永远不成功 → ExecStartPre(nginx -t) 死等
+```
+
+**而且绝不能指望 `unzip` 修好**——实测：
+
+```bash
+unzip -q -o www.zip        → 退出码 5，skipping: locales/... unable to get password
+unzip -q -o -P "" www.zip  → 退出码 2，bad CRC
+```
+
+正确做法：**直接从 N1 镜像拷贝明文 www**：
+
+```bash
+# 本机
+sudo tar -czf /tmp/www-n1.tar.gz -C /mnt/n1root/usr/trim www
+scp /tmp/www-n1.tar.gz root@<IP>:/tmp/
+# 盒子上（用 systemd-run，避免 SSH 断开被 logind 杀掉）
+systemd-run --unit=wwwx --collect --no-block \
+  /bin/sh -c "rm -rf /usr/trim/www && tar -xzf /tmp/www-n1.tar.gz -C /usr/trim"
+```
+
+### 坑 2：`nginx -t` 需要 125 秒 → systemd 默认 90 秒超时
+
+```text
+实测：nginx -t 耗时 125 秒（要读完 68MB www.zip + 校验 69MB www，慢 TF 卡）
+systemd TimeoutStartSec 默认 90s → 每次都被杀 → 无限重启
+```
+
+**它其实不是死循环，只是慢。** 加 drop-in：
+
+```text
+mkdir -p /etc/systemd/system/trim_nginx.service.d
+cat > /etc/systemd/system/trim_nginx.service.d/timeout.conf <<CONF
+[Service]
+TimeoutStartSec=300
+PrivateTmp=false
+CONF
+systemctl daemon-reload
+```
+
+### 坑 3：`trim_sac` 报 `password authentication failed for user "trim_sac_admin"`
+
+1.2 改用 **peer 认证**（不需要密码），1.1.31 用 md5。三处都要改：
+
+```bash
+# a) 建 1.2 新增的系统组（accountsrv 的 setfacl 也要用）
+groupadd -g 902 OfficialAppUsers
+
+# b) pg_ident.conf 加映射
+echo "sac_local     root              trim_sac_admin" >> /etc/postgresql/15/main/pg_ident.conf
+
+# c) pg_hba.conf —— ⚠️ 顺序很关键！
+#    必须插在 "local all all md5" 之前，否则被前面那行抢走
+sed -i "/^local *trim_sac *trim_sac_admin/d" /etc/postgresql/15/main/pg_hba.conf
+sed -i "/^local *all *all *md5/i local   trim_sac        trim_sac_admin                              peer map=sac_local" \
+    /etc/postgresql/15/main/pg_hba.conf
+
+# d) 重载
+su postgres -c "psql -tAc 'SELECT pg_reload_conf()'"
+systemctl restart trim_sac accountsrv
+```
+
+验证：`psql -U trim_sac_admin -d trim_sac -tAc "select current_user"` 应返回 `trim_sac_admin`。
+
+### 坑 4：`accountsrv` 报 `setfacl: g:OfficialAppUsers:rw-  Invalid argument`
+
+同样是缺组，`groupadd -g 902 OfficialAppUsers` 即可（N1 镜像 `/etc/group` 里查到的 GID）。
+
+### 附带发现的 DNS 问题
+
+```bash
+/etc/resolv.conf 只有 nameserver fe80::1%end0   → 解析全超时
+```
+
+改成可用的 IPv4 DNS：
+
+```text
+cat > /etc/resolv.conf <<CONF
+nameserver 192.168.1.1
+nameserver 223.5.5.5
+nameserver 119.29.29.29
+CONF
+```
+
+### 操作陷阱：SSH 断开会杀掉后台任务
+
+`nohup` 挡不住 systemd-logind 的会话清理。在盒子上跑长任务必须用：
+
+```bash
+systemd-run --unit=名字 --collect --no-block /bin/sh -c "..."
+```
+
+否则 SSH 一断，tar/unzip 立刻被杀（本次因此白跑了好几轮）。
+
+### 升级后验证清单
+
+```bash
+for s in trim_main trim_nginx trim_sac trim_http_cgi trim_tfa trim_app_center \
+         sysinfo_service accountsrv usersrv filestor_service imagesrv \
+         network_service trim_open_gateway extdev_service updatemgr zram-setup; do
+    printf '%-22s %s\n' "$s" "$(systemctl is-active $s)"
+done
+curl -s -o /dev/null -w 'Web=%{http_code}\n' http://127.0.0.1:5666/
+curl -s -o /dev/null -w 'sac=%{http_code}\n' \
+  http://127.0.0.1:5666/sac/rpcproxy/v1/new-user-guide/status   # 期望 401
+zramctl
+```
+
+期望：全部 active、Web=200、sac=401、zram 有 483MB。
