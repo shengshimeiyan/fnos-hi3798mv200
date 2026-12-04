@@ -86,6 +86,30 @@ for s in $CRITICAL; do
 done
 echo "   补启用:$MISSING"
 
+# ---- 3.5 安装 zram swap ----
+# 本板没有 systemd-zram-generator（/usr/lib/systemd/system-generators 里没有 zram
+# 生成器），而 zram-tools 的 zramswap.service 单元文件也缺失，所以之前
+# /sys/block/zram0/disksize 一直是 0 —— 启动日志里会看到 zram 创建失败。
+# 内核 CONFIG_ZRAM=y，zram0 设备本身存在，只需要写 disksize + swapon。
+echo ">>> 3.5 安装 zram swap（自带 unit，不依赖 zram-tools / zram-generator）"
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ -f "$SCRIPT_DIR/zram-setup" ] && [ -f "$SCRIPT_DIR/systemd/zram-setup.service" ]; then
+    mkdir -p "$TFROOT/usr/local/sbin" "$TFROOT/etc/systemd/system"
+    install -m 755 "$SCRIPT_DIR/zram-setup" "$TFROOT/usr/local/sbin/zram-setup"
+    install -m 644 "$SCRIPT_DIR/systemd/zram-setup.service" \
+             "$TFROOT/etc/systemd/system/zram-setup.service"
+    ln -sf /etc/systemd/system/zram-setup.service \
+           "$TFROOT/etc/systemd/system/multi-user.target.wants/zram-setup.service"
+    echo "   ✅ zram-setup 已安装并启用（lz4, 50% RAM, prio 100）"
+
+    # 干掉可能存在的 zram-generator 配置（生成器没装，写它是死配置）
+    rm -rf "$TFROOT/etc/systemd/zram-generator.conf.d"
+    # 屏蔽 zramswap，避免以后装 zram-tools 时重复建 zram 设备
+    ln -sf /dev/null "$TFROOT/etc/systemd/system/zramswap.service"
+else
+    echo "   ⚠️  缺少 zram-setup / zram-setup.service，跳过 zram"
+fi
+
 # ---- 4. 清理不存在的模块加载项 ----
 echo ">>> 4. 清理 modules-load.d（我们没有 msr/nft_fullcone/zfs）"
 for f in modules.conf trim-fullconenat-nft.conf trim-zfs.conf; do

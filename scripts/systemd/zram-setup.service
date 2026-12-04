@@ -1,0 +1,14 @@
+[Unit]
+Description=zram swap (lz4, 50% RAM, priority 100)
+ConditionPathExists=/sys/block/zram0/disksize
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/zram-setup start
+ExecStop=/usr/local/sbin/zram-setup stop
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

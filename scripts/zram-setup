@@ -1,0 +1,45 @@
+#!/bin/bash
+# zram swap for fnOS on Hi3798MV200 (1 GB RAM)
+# CONFIG_ZRAM=y, so zram0 already exists; we only need to size + swapon it.
+set -euo pipefail
+
+DEV=/dev/zram0
+SYS=/sys/block/zram0
+COMP=${ZRAM_COMP:-lz4}
+PERCENT=${ZRAM_PERCENT:-50}
+PRIO=${ZRAM_PRIO:-100}
+
+start() {
+    [ -e "$SYS/disksize" ] || { echo "zram0 not present" >&2; exit 1; }
+
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$DEV"; then
+        echo "$DEV already active"
+        return 0
+    fi
+
+    mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
+    size_bytes=$(( mem_kb * 1024 * PERCENT / 100 ))
+
+    # clean state in case a previous attempt left it half configured
+    echo 1 > "$SYS/reset" 2>/dev/null || true
+
+    if [ -e "$SYS/comp_algorithm" ]; then
+        echo "$COMP" > "$SYS/comp_algorithm" 2>/dev/null || true
+    fi
+
+    echo "$size_bytes" > "$SYS/disksize"
+    mkswap -L zram0 "$DEV" >/dev/null
+    swapon -p "$PRIO" "$DEV"
+    echo "zram0 up: $((size_bytes/1024/1024)) MB, $(cat "$SYS/comp_algorithm" | tr -d '\n'), prio $PRIO"
+}
+
+stop() {
+    swapoff "$DEV" 2>/dev/null || true
+    echo 1 > "$SYS/reset" 2>/dev/null || true
+}
+
+case "${1:-start}" in
+    start) start ;;
+    stop)  stop  ;;
+    *)     echo "usage: $0 {start|stop}" >&2; exit 1 ;;
+esac

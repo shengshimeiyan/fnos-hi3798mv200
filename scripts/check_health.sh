@@ -75,9 +75,21 @@ else
 fi
 
 echo
-echo "[5/5] 资源"
+ echo "[5/5] 资源与 swap"
 free -m | awk 'NR==2 {printf "  内存: %sMB 总 / %sMB 可用\n", $2, $7}'
 findmnt -n -o SOURCE,FSTYPE,SIZE,AVAIL / | sed 's/^/  rootfs: /'
+
+if zramctl 2>/dev/null | grep -q zram0; then
+    printf '  %s✅%s zram: ' "$GRN" "$RST"
+    zramctl --noheadings 2>/dev/null | awk '{print $1, $2, $3}'
+else
+    printf '  %s❌%s zram0 未配置（disksize=0，启动日志会报 zram 创建失败）\n' \
+        "$RED" "$RST"
+    echo "     修复: systemctl enable --now zram-setup"
+    echo "           或重装时用 scripts/zram-setup + scripts/systemd/zram-setup.service"
+    fail=$((fail + 1))
+fi
+
 swap_info=$(swapon --show 2>/dev/null)
 if [ -n "$swap_info" ]; then
     printf '%s\n' "$swap_info" | tail -n +2 | sed 's/^/  swap: /'

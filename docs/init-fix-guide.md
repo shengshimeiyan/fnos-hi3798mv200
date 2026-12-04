@@ -74,7 +74,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 ```
 
 | 返回 | 含义 | 下一步 |
-|---|---|---|
+| --- | --- | --- |
 | **502** | `trim_sac` 没起来 / socket 不存在 | ← **90% 是这种情况**，看第四节 |
 | **401** | 后端正常，只是未认证 | 后端没问题，问题在前端缓存，试 Ctrl+F5 |
 | **200** | 完全正常 | 检查 `/home` 是否有残留目录（第五节） |
@@ -275,7 +275,7 @@ systemctl reset-failed
 ## 八、本次排查踩过的坑（时间线回顾）
 
 | 误判 | 真相 |
-|---|---|
+| --- | --- |
 | 以为 WebSocket 502 是根因 | `/websocket` 用普通 GET 测必然 502；带 Upgrade 头是 101，后端一直好的 |
 | 以为数据库有残留用户 | `users`/`userdata`/`longtoken` 全是 0 行，数据库干净 |
 | 以为 `/home/anna` 是全部原因 | 它确实是一个因素，但清掉后仍然进登录页 |
@@ -436,3 +436,105 @@ passwd -l root        # 用完再把 root 锁回去
 sudo passwd -l root
 grep '^root:' /etc/shadow | cut -d: -f2 | cut -c1   # 确认是 !
 ```
+
+---
+
+## 十二、zram 创建失败（启动日志报错）
+
+### 症状
+
+启动跑码里能看到 zram 相关的失败，系统起来后：
+
+```bash
+zramctl                      # 没有任何输出
+cat /sys/block/zram0/disksize  # 0
+free -m                      # Swap 只有 TF 卡的 4G，没有 zram
+```
+
+但 `/sys/block/zram0` 和 `/dev/zram0` **是存在的**——内核 `CONFIG_ZRAM=y`，
+设备节点一直在，只是没人去写 `disksize`。
+
+### 为什么
+
+本板这套 rootfs 里，**两套 zram 机制都是残缺的**：
+
+| 机制 | 状态 |
+| --- | --- |
+| `zram-tools` 的 `zramswap.service` | **单元文件根本不存在**（`find / -name zramswap.service` 无结果），只有 `/etc/default/zramswap` 残留 |
+| `systemd-zram-generator` | **生成器没装**（`/usr/lib/systemd/system-generators/` 里没有 zram），但 `/etc/systemd/zram-generator.conf` 在工作 |
+
+所以：配置文件都在，能干活的可执行体一个都没有。
+之前 `systemctl mask zramswap` 报的 `failed` 就是因为它指向一个不存在的单元。
+
+### 修复：自带一个 unit，不依赖任何包
+
+仓库里已经准备好两个文件：
+
+```text
+scripts/zram-setup                    # /usr/local/sbin/zram-setup
+scripts/systemd/zram-setup.service    # /etc/systemd/system/zram-setup.service
+```
+
+在盒子上安装：
+
+```bash
+sudo install -m 755 scripts/zram-setup /usr/local/sbin/zram-setup
+sudo install -m 644 scripts/systemd/zram-setup.service \
+     /etc/systemd/system/zram-setup.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now zram-setup
+```
+
+或者重装时直接跑 `config_tf_rootfs.sh`，它会在第 3.5 步自动装好。
+
+### 参数
+
+| 项 | 值 | 说明 |
+| --- | --- | --- |
+| 设备 | `/dev/zram0` | 内核内建，已存在 |
+| 算法 | `lz4` | 板上可用：`lz4 lz4hc zstd deflate`，lz4 最快 |
+| 大小 | RAM 的 50%（约 483 MB） | 可用环境变量覆盖：`ZRAM_PERCENT` |
+| swap 优先级 | 100 | 高于 TF 卡 swap（-1），优先使用 |
+
+可按需覆盖：
+
+```bash
+sudo ZRAM_PERCENT=75 ZRAM_COMP=zstd systemctl restart zram-setup
+# 或在 unit 里加 Environment=ZRAM_PERCENT=75
+```
+
+### 验证
+
+```bash
+zramctl
+#  NAME       ALGORITHM DISKSIZE DATA COMPR TOTAL STREAMS MOUNTPOINT
+#  /dev/zram0 lz4         483.2M   4K   70B   20K         [SWAP]
+
+swapon --show
+#  NAME           TYPE        SIZE USED PRIO
+#  /dev/mmcblk1p3 partition     4G 9.7M   -1
+#  /dev/zram0     partition 483.2M   0B  100    ← 优先生效
+
+free -m          # Swap 总量 = 4G + 483M ≈ 4579 MB
+systemctl is-active zram-setup   # active
+systemctl is-enabled zram-setup  # enabled（开机自启）
+```
+
+### 顺带清理的两处死配置
+
+```bash
+# zram-generator 没装，这份配置永远不会生效
+sudo rm -rf /etc/systemd/zram-generator.conf.d
+
+# 屏蔽 zramswap，防止以后装 zram-tools 时重复建 zram 设备
+sudo ln -sf /dev/null /etc/systemd/system/zramswap.service
+```
+
+`config_tf_rootfs.sh` 已经包含这两步。
+
+### 为什么不是必须
+
+TF 卡上已经有 4 GB swap 分区（`/dev/mmcblk1p3`），系统不会 OOM。
+但**TF 卡 swap 走 SD 卡 I/O，延迟高、还磨损卡**；zram 在内存里压缩，
+速度快一个数量级，而且优先级设成 100 会优先被使用，
+实际能把 TF 卡 swap 的写入量压到接近零。
