@@ -365,3 +365,74 @@ free -m | head -2
 ```
 
 期望：全部 `active`、三个 socket 都在、`/sac/` 返回 401、失败单元 0。
+---
+
+## 十一、root 密码策略（当前状态：已锁定）
+
+### 当前配置
+
+```text
+root 密码 : 已锁定（/etc/shadow 里 hash 前缀为 `!`，无法密码登录）
+管理员账号: admin（uid=1000，属于 Administrators + Users 组）
+admin 权限: sudo (ALL:ALL) ALL —— 可在面板、SSH、串口里 `sudo -i` 拿 root shell
+```
+
+验证：
+
+```bash
+grep '^root:' /etc/shadow | cut -d: -f2 | cut -c1     # 输出 !  = 已锁定
+sudo -l -U admin | tail -2                            # 应显示 (ALL : ALL) ALL
+```
+
+### 为什么锁定
+
+- 日常管理走 `admin` + `sudo`，不需要 root 直接登录
+- root 弱密码（诊断期用的 `fnos123`）留着是风险
+- `sudo -i` 仍然能拿到完整 root shell，功能不受影响
+
+### 忘记 admin 密码怎么救
+
+### 方法一：拔 TF 卡改 shadow（最可靠）
+
+```bash
+# 在另一台 Linux 机器上
+sudo mount /dev/mmcblk0p2 /mnt/tf
+# 解锁 root 并设置临时密码
+HASH=$(openssl passwd -6 -salt tmpsalt '临时密码')
+sudo python3 - "$HASH" <<'PY'
+import sys
+h = sys.argv[1]
+p = '/mnt/tf/etc/shadow'
+lines = open(p).read().splitlines()
+out = []
+for ln in lines:
+    f = ln.split(':')
+    if f[0] == 'root':
+        f[1] = h
+        ln = ':'.join(f)
+    out.append(ln)
+open(p, 'w').write('\n'.join(out) + '\n')
+PY
+sync && sudo umount /mnt/tf
+```
+
+插回开机后用 root + 临时密码登录，再：
+
+```bash
+passwd admin          # 重设 admin 密码
+passwd -l root        # 用完再把 root 锁回去
+```
+
+### 方法二：串口 + GRUB/内核参数
+
+无 initramfs，走 `init=/bin/sh` 也行，但要改 bootargs 分区（p2），比方法一麻烦。
+
+### 重装时建议
+
+装完向导、确认 admin 能登录后，立刻执行：
+
+```bash
+# 解锁 → 设临时密码验证 → 再锁定，或者直接锁
+sudo passwd -l root
+grep '^root:' /etc/shadow | cut -d: -f2 | cut -c1   # 确认是 !
+```
