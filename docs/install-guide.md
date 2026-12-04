@@ -113,6 +113,20 @@ python3 -c 'import asyncio,websockets; ... ws://<IP>:5666/websocket?type=main'
 
 浏览器打开 `http://<盒子IP>:5666`，此时应出现**初始化向导**。
 
+> ⚠️ **如果没出现向导、直接跳到登录框**，看专门的手册：
+> **[`docs/init-fix-guide.md`](init-fix-guide.md)**
+>
+> 一句话定性（30 秒）：
+> ```bash
+> curl -s -o /dev/null -w '%{http_code}\n' \
+>   http://<IP>:5666/sac/rpcproxy/v1/new-user-guide/status
+> #   502 → trim_sac 没起来（多半是禁用了依赖链上的服务）
+> #   401 → 后端正常，前端缓存问题，Ctrl+F5
+> ```
+> 最常见的根因是 `trim_sac` 启动时要求 5 个 RPC 服务就绪
+> （main/sysinfo/imagesrv/filestor/network），缺一个就 panic，
+> socket 不存在 → nginx 502 → 前端拿不到状态 → 退回登录页。
+
 若报"用户名已存在"：说明有残留的调试账号，清掉：
 
 ```sql
@@ -122,15 +136,49 @@ DELETE FROM users;
 userdel -r admin; systemctl restart usersrv
 ```
 
+另外 `/home` 下的残留目录也会让前端认为"已初始化"，一并清掉：
+
+```bash
+ls -la /home/    # 有目录但没有对应 passwd 条目 = 残留
+mv /home/<残留> /home/<残留>.bak
+```
+
 然后按向导创建账号即可进入主界面。
+
+### 服务启用清单（照抄，别自己精简）
+
+装完之后先跑这两个：
+
+```bash
+sudo ./scripts/config_tf_rootfs.sh   # 只禁高内存应用，保留全部依赖链
+sudo ./scripts/check_health.sh       # 逐项校验，任何 ❌ 都会导致 502
+```
+
+**绝对不能禁用**：所有 `trim_*`、`sysinfo_service`、`accountsrv`、`usersrv`、
+`filestor_service`、`imagesrv`、`network_service`、`rpc_broker`、`postgresql`。
+
+**可以安全禁用**：`docker`/`containerd`/`mediasrv`/`ai_manager`/`face_det`/`img2vec`/
+`auto_thumbnailer`/`dlcenter`/`backup_service`/`cloud_storage_dav`/`dsmgr`/
+`libvirtd`/`ovs-vswitchd`/`nut-server`/`nfs-server`/`samba-ad-dc`/`dpdk`。
 
 ## 八、验证清单
 
 ```bash
-systemctl is-active trim_main trim_nginx trim_http_cgi trim_tfa \
-  sysinfo_service accountsrv usersrv postgresql@15-main ssh
+sudo ./scripts/check_health.sh
+```
+
+它会检查：关键服务是否 active、三个 socket 是否存在、
+`/sac/` 返回 401 还是 502、失败单元数、内存/swap/rootfs。
+
+手动版：
+
+```bash
+systemctl is-active trim_main trim_nginx trim_http_cgi trim_tfa trim_sac \
+  sysinfo_service accountsrv usersrv filestor_service imagesrv postgresql
 free -m && swapon --show
 curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5666
+curl -s -o /dev/null -w '%{http_code}' \
+  http://127.0.0.1:5666/sac/rpcproxy/v1/new-user-guide/status   # 期望 401
 ```
 
 全部 active、swap 有 zram、Web 返回 200 即成功。

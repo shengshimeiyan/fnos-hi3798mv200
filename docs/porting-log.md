@@ -707,3 +707,86 @@ sysfs 快照只能作辅助。后续改进方向：以 dmesg 的 Attached 行或
 注意脚本的控制器匹配用 `*f98a0000*` / `*f9890000*` / `*f9880000*`
 （不带 `.usb` 后缀），以同时兼容 4.4 的 `f9890000.ehci` 命名与
 7.4 的 `f9890000.usb` 命名。
+
+## 20. ⚠️ 重新移植时的致命坑：禁用 trim_* 服务会让 Web 面板退化到登录页
+
+2026-12-04 重做 TF 卡时踩到。症状：fnOS 能启动、`http://IP:5666` 返回 200，
+但**不出现初始化向导，直接显示登录界面**，而当时 `users` 表是 0 行、
+`/home` 是空的，数据库完全干净。
+
+### 根因：服务依赖链被剪断
+
+```
+前端 → GET /sac/rpcproxy/v1/new-user-guide/status
+     → nginx `location /sac/` → unix:/var/run/trim_sac_ext.socket
+     → 该 socket 由 trim_sac 创建
+     → trim_sac 启动时 trimrpc.defaultInit 会 ApplyPermission 要求 5 个 RPC 服务就绪：
+       com.trim.main / com.trim.sysinfo / com.trim.imagesrv
+       com.trim.filestor / com.trim.network
+     → 缺任一个就 panic：
+       "ApplyPermission ... error, not all services ready, request:5, received:4"
+     → socket 不存在 → nginx 返回 502
+     → 前端拿不到初始化状态 → 直接退回登录页
+```
+
+另一条独立故障链：
+
+```
+trim_main 启动时向 sysinfo_service 取系统语言配置
+  → 拿不到就无限重试并打日志：
+    "failed to get system lang conf: Couldn't connect to server, trys: N"
+  → 卡在 loading handlers，不绑定 /run/trim_cgi.socket
+```
+
+### 判断方法（不拔卡、不猜密码）
+
+```bash
+# 1. WebSocket 其实可能是好的，别误判
+#    curl 直接 GET /websocket 返回 502 是正常的（缺 Upgrade 头），
+#    真正要测的是带 Upgrade 的握手：
+python3 -c '...'   # 期望 HTTP/1.1 101 Switching Protocols
+#    握手成功后发 {"req":"getSI","reqid":"1","si":""}
+#    正常返回 {"result":"fail","errno":10000002}（缺 si token，但后端活着）
+
+# 2. 真正要看的是 /sac/ 路径
+curl -s -o /dev/null -w '%{http_code}\n' \
+  http://IP:5666/sac/rpcproxy/v1/new-user-guide/status
+#   502 = trim_sac 没起来（这就是"退化到登录页"的原因）
+#   401 = 后端正常，只是未认证 ✅
+```
+
+### 服务分类：哪些能禁，哪些绝对不能禁
+
+**绝对必须启用**（动了就 502 / 不出初始化向导）：
+
+```
+trim_main  trim_nginx  trim_http_cgi  trim_tfa  trim_init  trim_connect
+trim_sac   trim_app_center  trim_license  trim_diskpowerd
+trim_file_monitor  trim_upload  trim_raid_check  trim_trashbind
+sysinfo_service  accountsrv  usersrv  filestor_service  imagesrv
+network_service  rpc_broker  postgresql@15-main
+```
+
+**可以安全禁用**（不在依赖链上，且吃内存）：
+
+```
+docker docker.socket containerd
+mediasrv  ai_manager  face_det  img2vec  auto_thumbnailer
+dlcenter  backup_service  cloud_storage_dav  dsmgr
+libvirtd  ovs-vswitchd  nut-server  nfs-server  samba-ad-dc
+dpdk  trim_sharelink
+```
+
+实测这套配置：内存 966MB / 可用 476MB，失败单元 0，功能完整。
+
+### 已修正
+`scripts/config_tf_rootfs.sh` 已改写：只禁上面第二组，
+并在启用阶段**幂等确保**第一组全部启用（缺了就补 symlink），
+脚本结尾还会逐项校验依赖链，任何一项没启用都会打 ❌ 提示。
+
+### 顺带记下的两个数据点
+- `/home/<用户名>` 目录残留（uid=1000）也会让前端认为"已初始化"，
+  重做卡时要把 `/home` 清空（`users` 表 + `/home` 两处都要干净）。
+- 串口控制台在本板上**只有回显、没有命令输出**（agetty/终端问题），
+  不能用它执行诊断命令；排查要走 HTTP 接口 + `systemctl` 通过 Web 终端，
+  或者临时改 root 密码后从别处 ssh。
