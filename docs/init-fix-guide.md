@@ -716,3 +716,86 @@ zramctl
 ```
 
 期望：全部 active、Web=200、sac=401、zram 有 483MB。
+
+---
+
+## 十四、版本号显示的完整链条（面板显示旧版本排查实录）
+
+### 症状
+
+系统实际已是 1.2.1011（`/usr/trim/etc/version` 正确、二进制是 TRIM v1.2.1、
+前端是 1.2 新版 `index-D1auxRov.js`），但面板和串口横幅仍显示 **1.1.31**，
+且无痕窗口也显示旧版本 → 不是浏览器缓存。
+
+### 版本号的真实来源（一层一层挖出来的）
+
+```text
+/var/lib/updatemgr/state.db              ← ① updatemgr 的状态库（加密 SQLite）
+   （1.2 新增；升级当天首次启动时从 dpkg 快照了 1.1.31）
+        ↓ 改写
+/var/lib/dpkg/status 里 trim 包的 Version 字段   ← ② dpkg 数据库
+        ↓ 被 apt list --installed 读取
+/usr/trim/bin/show_startup_info.sh       ← ③ 启动横幅脚本（每次开机重写 /etc/issue）
+        ↓ 重写
+/etc/issue + 面板 API getTrimVersion
+```
+
+关键点：
+
+- **`/usr/trim/etc/version` 不是版本号的来源**——改它没用。
+- **`/etc/issue` 每次开机被 show_startup_info.sh 重写**——单独改它会在下次
+  开机被打回。
+- 真正源头是 **dpkg 数据库**，但 1.2 的 `updatemgr` 会把 dpkg 「自愈」回它
+  state.db 里记录的版本。
+
+### show_startup_info.sh 的取版本逻辑（第 33 行）
+
+```bash
+TRIM_VERSION=$(apt list --installed 2>/dev/null | grep '^trim/' | awk -F'[ ]' '{print $2}')
+```
+
+### 正确的改法（顺序不能错）
+
+```bash
+# 1. 先停 updatemgr（否则它会把 dpkg 改回旧版本）
+systemctl stop updatemgr
+
+# 2. 改 dpkg 数据库里 trim 包的 Version
+sed -i "/^Package: trim\$/,/^$/s/^Version: 1\.1\.31\$/Version: 1.2.1011/" \
+    /var/lib/dpkg/status
+
+# 3. 让 updatemgr 重启，重新从 dpkg 做快照（此后两库一致，不再打架）
+systemctl start updatemgr
+
+# 4. 立即刷新横幅（不重启也生效）
+bash /usr/trim/bin/show_startup_info.sh     # 重写 /etc/issue
+```
+
+验证：
+
+```bash
+dpkg -l trim | tail -1          # ii  trim  1.2.1011  all  TRIM NAS
+grep "fnOS v" /etc/issue        # OS version: fnOS v1.2.1011
+```
+
+改完重启一次验证稳定（updatemgr 重启后快照已同步，不会再改回）。
+
+### updatemgr 的状态库
+
+```text
+/var/lib/updatemgr/state.db     加密的 SQLite（非标准头，strings 读不出内容）
+/var/lib/updatemgr/state.key    64 字节解密密钥
+```
+
+它由 Go + GORM 实现，`strings /usr/trim/bin/updatemgr` 能看到
+`/var/lib/updatemgr/state.db`、`auto install`、`verify patch descriptor` 等字样。
+内容无法直接编辑——所以唯一的安全改法就是上面「先停再改再启动」的顺序，
+让 updatemgr 自己重新快照。
+
+### 顺带的两个发现
+
+- ophub/fnnas 仓库提供 `fnnas-update`（更新内核）、`fnnas-install`（写入
+  eMMC）、`fnnas-sync`（同步服务脚本）三个官方命令——但本机没装这套
+  ophub 定制脚本，是 OEM rootfs（玩客云 OES Plus 镜像），所以用不上。
+- 1.2 的 nginx 重启后第二次起 Web 只要 8 秒（校验结果被缓存），首次约
+  125 秒——不要看到 5666 没起来就以为挂了，先等满 3 分钟再判断。
