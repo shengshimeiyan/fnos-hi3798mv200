@@ -799,3 +799,84 @@ grep "fnOS v" /etc/issue        # OS version: fnOS v1.2.1011
   ophub 定制脚本，是 OEM rootfs（玩客云 OES Plus 镜像），所以用不上。
 - 1.2 的 nginx 重启后第二次起 Web 只要 8 秒（校验结果被缓存），首次约
   125 秒——不要看到 5666 没起来就以为挂了，先等满 3 分钟再判断。
+
+---
+
+## 十五、FN Connect 打不通：DNS 是 IPv6 链路本地地址（已修复 ✅）
+
+### 症状
+
+面板开启 FN Connect 后外网访问报「网络错误或设备未启用」。
+`/var/log/trim-connect/error.log` 里两种超时交替出现：
+
+```text
+request trim api error : Post "https://fnos.net/api/v1/nas/server/apply":
+                          net/http: TLS handshake timeout
+apply connect server error : 3000009 Network Error
+Account auth error : Post "http://unix/rpc/get-account-status":
+                      context deadline exceeded
+```
+
+### 关键干扰：网络「看起来」是好的
+
+```bash
+curl https://fnos.net/            # 200，0.38s   ← 能通！
+getent hosts fnos.net             # 正常解析
+ping 116.136.45.88（中继）         # 通
+```
+
+**网络没问题，为什么 pxy 连不上？** 因为 curl 走 glibc（有缓存），
+而 **pxy 是 Go 程序，用自带解析器，每次都真查 DNS**。
+
+### 根因
+
+```text
+/etc/resolv.conf:  nameserver fe80::1%end0      ← 唯一的 DNS 是 IPv6 链路本地
+                                                路由器 DHCP 下发，实际不可用
+```
+
+第一次排查时直接改过这个文件，但 **NetworkManager 每次 DHCP 续约都会
+覆盖回去**（文件 mtime 每次变化）——治标不治本。
+
+### 持久修复：改 NM 的连接配置，而不是改文件
+
+```bash
+CON=$(nmcli -t -f NAME,DEVICE con show --active | grep ":end0" | cut -d: -f1)
+nmcli con mod "$CON" ipv4.dns "192.168.1.1 223.5.5.5" ipv4.ignore-auto-dns yes
+nmcli con up "$CON"
+grep nameserver /etc/resolv.conf     # 应为两个 IPv4
+```
+
+`ipv4.ignore-auto-dns yes` 是关键——不再接受 DHCP 下发的 DNS，
+重启也不会被覆盖。
+
+修复后重启服务验证：
+
+```bash
+systemctl restart trim_connect
+# 等 1 分钟，info.log 应出现且不再重复:
+#   start proxy client remote ip 116.136.45.88 port 7201 domain tjunlp.fnos.net
+# error.log 不再新增 TLS handshake timeout
+# pxy 进程存活时间持续增长（不再崩溃循环）
+```
+
+### 外部验证
+
+用手机流量（非本家 WiFi）访问 `https://<你的ID>.fnos.net` → 应返回 200，
+打开 fnOS 登录页。实测 2026-12-05 通过。
+
+### 顺带：1.2 的 pxy 修好了 1.1.31 的老 panic
+
+1.1.31 时代 pxy 启动即 panic（缺 `trimrpc.defaultInit()` 调用，trimrpc
+client 为 nil → `GetMachineID` 空指针，退出码 2，见旧结论「FN Connect 无法
+修复」）。**1.2.1011 的 pxy 3.0.0 改了架构**：`trim-connect` 主进程先完成
+RPC 初始化，再 fork pxy——所以升级到 1.2 后 FN Connect 从「二进制缺陷」
+变成了「只要 DNS 正常就能跑」。
+
+上一轮「FN Connect 无法修复」的结论对 1.1.31 成立，对 1.2 不成立。
+
+### 这个坑影响所有 Go 服务
+
+fnOS 的 Go 服务（pxy、trim-connect、updatemgr 等）都自带 DNS 解析器，
+不走 glibc 缓存。resolv.conf 里的 DNS 不可用时它们全挂，而 curl 测试却
+显得一切正常——**排查网络问题时别只 curl，要看 resolv.conf 本身**。
