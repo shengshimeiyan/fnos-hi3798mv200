@@ -16,7 +16,7 @@
 飞牛影视/相册安装后，添加媒体库报「文件路径无法访问」/「初始化应用目录结构失败」，
 应用中心日志显示：
 
-```
+```text
 [ERROR] md_create failed: /dev/md0
 [ERROR] acl_get_file failed: errno=95 (EOPNOTSUPP)
 trimacl_get_file returned nil (errno=95: operation not supported)
@@ -27,7 +27,7 @@ trimacl_get_file returned nil (errno=95: operation not supported)
 fnOS 1.2 的用户态（`libtrimacl.so`、`trim`、各官方应用）深度依赖飞牛私有 ACL：
 它把权限信息存在两个 xattr 里：
 
-```
+```text
 system.trim_acl      ← ACL 主体（用户/组/权限位）
 system.trim_flags    ← inode 标志（只读、隐藏等）
 ```
@@ -39,7 +39,7 @@ system.trim_flags    ← inode 标志（只读、隐藏等）
 
 逆向 `libtrimacl.so` 后发现：
 
-```
+```text
 它只用标准 libc 函数：
   getxattr / setxattr / fgetxattr / lgetxattr / removexattr
   faccessat
@@ -57,14 +57,14 @@ system.trim_flags    ← inode 标志（只读、隐藏等）
 
 社区已有完整逆向项目：
 
-```
+```text
 https://github.com/CharlesGool/fnOS-cust-kernel
 git clone --depth 1 https://github.com/CharlesGool/fnOS-cust-kernel.git
 ```
 
 结构：
 
-```
+```text
 patches/kernel/  : 110 个补丁（针对 Linux 6.18 LTS / x86_64）
   0015-trimacl-WIP-Kconfig-attr.c-trim_acl.c.patch   ← trim_acl.c 主体 (1861行)
   0016-trimacl-trim_acl.c-trim_flags.c-attr.c.patch  ← trim_flags.c (386行)
@@ -83,7 +83,7 @@ patches/kernel/  : 110 个补丁（针对 Linux 6.18 LTS / x86_64）
 
 完整源码已存入本仓库 `kernel-patches/trimacl/`：
 
-```
+```text
 01-modifications.patch       ← 对现有内核文件的改动（14 文件，252 行）
 fs/trim_acl.c                ← trimacl 核心逻辑（1861 行，从 0015/0016）
 fs/trim_flags.c              ← trim flags（386 行）
@@ -141,7 +141,7 @@ origin_may_delete()        ← 返回 -EOPNOTSUPP（无 namei 绕过钩子）
 
 ## 六、关键坑 1：`trim_stub.c` 的 weak 桩
 
-```
+```text
 fs/trim_stub.c 里有一堆 __weak 函数，全部返回 0/false：
   is_str_num() → false
   is_vol() → 0
@@ -151,7 +151,7 @@ fs/trim_stub.c 里有一堆 __weak 函数，全部返回 0/false：
 补丁 0015 把它们作为**临时桩**，补丁 0034 才删除。我们一开始没删 0034，
 导致这些 weak 桩覆盖了 `trimvfs.c` 里的真实实现：
 
-```
+```text
 现象: is_str_num("1") 恒返回 false → vol1 识别失败 → type: 0
 修复: 删除 fs/trim_stub.c 和 fs/trimvfs_stub.c（即补丁 0034 的效果）
 ```
@@ -165,7 +165,7 @@ fs/trim_stub.c 里有一堆 __weak 函数，全部返回 0/false：
 fnOS 原设计中 `/volN` 是根文件系统的一部分。我们的移植里 `/vol1` 是**独立挂载的 btrfs**，
 `sb_is_system_root()` 返回 false，导致：
 
-```
+```text
 is_mount_on_vol_d(): if (!sb_is_system_root(dentry->d_sb)) return 0;   ← 提前返回
 d_is_vol_path():     同样提前返回
 ```
@@ -174,7 +174,7 @@ d_is_vol_path():     同样提前返回
 
 修复后：
 
-```
+```text
 dmesg: [trim-mounts-hash]dentry 'vol1' type: 1   ← 从 0 变成 1 ✅
 ```
 
@@ -216,7 +216,7 @@ python3 mkimg.py /home/guigui/fnos-ec6109u/firmware/kernel_trimacl4.bin
 
 ### 验证结果（已确认）
 
-```
+```text
 内核         : #118 SMP ✅
 dmesg        : [trim-mounts-hash]dentry 'vol1' type: 1 ✅
 getfattr     : system.trim_acl → "No such attribute"（handler 已注册）✅
@@ -244,7 +244,7 @@ Image 大小   : 31,129,608 / 33,035,392（余量 1.82MB）✅
 
 飞牛影视添加媒体库仍报「文件路径无法访问」。分析：
 
-```
+```text
 手机 App 1.38.4 每 5 秒 POST /v/api/v1/user/getData → 200 但 41 字节
 /v/api/v1/mediadb/sum → {"message":"Not Implemented, please update."}
 ```
@@ -268,3 +268,55 @@ Image 大小   : 31,129,608 / 33,035,392（余量 1.82MB）✅
 ```
 
 （该内核含 PCI/MD RAID/watchdog/xtables/ACL 支持，但不含 trimacl 私有补丁）
+
+---
+
+## 十三、补充：应用用户的 POSIX 组权限
+
+trimacl 打通后，相册/影视仍报「无该文件夹访问权限」。这次**不是内核问题**，
+而是目录的 POSIX 属组不对：
+
+```text
+/vol1/1000/电影   属主 admin:Users(1001)   mode 755
+trim-media 用户   组 AppUsers(901), OfficialAppUsers(902)   ← 不在 Users 组
+trim.photos 用户  组 AppUsers(901), OfficialAppUsers(902)   ← 同样
+→ 只能匹配 other = r-x（只读）
+```
+
+正常 fnOS 卷目录带 `system.trim_acl`，通过 `OfficialAppUsers` 组授权给应用；
+手动创建的环境没设置这个 ACL，回退到 POSIX 权限后就只读。
+
+修复（对所有卷目录）：
+
+```bash
+for d in /vol1/1000 /vol1/1000/电影 /vol1/1000/照片; do
+  setfacl -m g:OfficialAppUsers:rwx "$d"
+done
+```
+
+验证：
+
+```bash
+su -s /bin/sh trim-media -c "touch /vol1/1000/电影/_t && echo 可写"
+su -s /bin/sh trim.photos -c "touch /vol1/1000/照片/_t && echo 可写"
+```
+
+**结论**：在这套移植环境里创建任何给 fnOS 应用用的目录后，都要显式给
+`OfficialAppUsers` 组授权，否则应用只读。
+
+---
+
+## 十四、遗留：客户端 `invalid sign`
+
+修复权限后，`/v/api/v1/mediadb/sum` 仍返回：
+
+```json
+{"code":5000,"msg":"invalid sign","data":null}
+```
+
+这是手机 App 1.38.4 与 fnOS 1.2.1011 的签名/版本契约不匹配（App 计算签名的
+方式或密钥与这套拼凑系统不一致）。内核、trimacl、卷识别、POSIX 权限都已打通，
+这一层属于用户态客户端问题。可行路径：
+1. 用浏览器面板（Web 前端与系统版本配套）操作
+2. 更新手机 App
+3. 直接用 VLC/nPlayer 读 SMB
