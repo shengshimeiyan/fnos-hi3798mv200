@@ -1,0 +1,406 @@
+diff --git a/fs/Kconfig b/fs/Kconfig
+index 70a1d0760..8e9b161fc 100644
+--- a/fs/Kconfig
++++ b/fs/Kconfig
+@@ -429,3 +429,12 @@ config FDTABLE_KUNIT_TEST
+ 	  of the fdtable structure and allocation.
+ 
+ endmenu
++
++config FS_TRIM_ACL
++	bool "Trim ACL support (fnOS compatible)"
++	depends on FS_POSIX_ACL
++	default y
++	help
++	  fnOS proprietary ACL layer, reverse-engineered from the vendor
++	  kernel. Provides trimacl permission checks and the trim syscall
++	  family used by the fnOS userspace (trimacl, trimvfs).
+diff --git a/fs/Makefile b/fs/Makefile
+index 16f1108b6..f1311018b 100644
+--- a/fs/Makefile
++++ b/fs/Makefile
+@@ -18,6 +18,8 @@ obj-y :=	open.o read_write.o file_table.o super.o \
+ 		kernel_read_file.o mnt_idmapping.o remap_range.o pidfs.o \
+ 		file_attr.o fserror.o nullfs.o failfs.o
+ 
++obj-$(CONFIG_FS_TRIM_ACL)	+= trimvfs.o trim_acl.o trim_flags.o trim_glue.o
++
+ obj-$(CONFIG_BUFFER_HEAD)	+= buffer.o mpage.o
+ obj-$(CONFIG_PROC_FS)		+= proc_namespace.o
+ obj-$(CONFIG_LEGACY_DIRECT_IO)	+= direct-io.o
+diff --git a/fs/btrfs/Makefile b/fs/btrfs/Makefile
+index b15122aa2..43919a71c 100644
+--- a/fs/btrfs/Makefile
++++ b/fs/btrfs/Makefile
+@@ -49,3 +49,4 @@ btrfs-$(CONFIG_BTRFS_FS_RUN_SANITY_TESTS) += tests/free-space-tests.o \
+ ifeq ($(CONFIG_BLK_DEV_ZONED),y)
+ btrfs-$(CONFIG_BTRFS_FS_RUN_SANITY_TESTS) += tests/zoned-tests.o
+ endif
++obj-$(CONFIG_FS_TRIM_ACL) += trim_acl.o
+diff --git a/fs/btrfs/fs.h b/fs/btrfs/fs.h
+index 2dd167c32..9faef51d2 100644
+--- a/fs/btrfs/fs.h
++++ b/fs/btrfs/fs.h
+@@ -34,6 +34,7 @@
+ #include "async-thread.h"
+ #include "block-rsv.h"
+ #include "messages.h"
++#include <linux/trim_acl.h>
+ 
+ struct inode;
+ struct super_block;
+@@ -280,6 +281,8 @@ enum {
+ 	BTRFS_MOUNT_IGNOREMETACSUMS		= (1ULL << 31),
+ 	BTRFS_MOUNT_IGNORESUPERFLAGS		= (1ULL << 32),
+ 	BTRFS_MOUNT_REF_TRACKER			= (1ULL << 33),
++	// shasure - trimacl
++	BTRFS_MOUNT_TRIM_ACL			= (1ULL << 62),
+ };
+ 
+ /* These mount options require a full read-only fs, no new transaction is allowed. */
+diff --git a/fs/btrfs/xattr.c b/fs/btrfs/xattr.c
+index cbee10b6b..1e0a895d2 100644
+--- a/fs/btrfs/xattr.c
++++ b/fs/btrfs/xattr.c
+@@ -484,6 +484,8 @@ const struct xattr_handler * const btrfs_xattr_handlers[] = {
+ 	&btrfs_trusted_xattr_handler,
+ 	&btrfs_user_xattr_handler,
+ 	&btrfs_btrfs_xattr_handler,
++	&trim_inode_flags_xattr_handler,
++	&btrfs_xattr_trimacl_access_handler,
+ 	NULL,
+ };
+ 
+diff --git a/fs/btrfs/xattr.h b/fs/btrfs/xattr.h
+index 0ce10e4ec..3e45adc3d 100644
+--- a/fs/btrfs/xattr.h
++++ b/fs/btrfs/xattr.h
+@@ -24,6 +24,17 @@ int btrfs_setxattr_trans(struct inode *inode, const char *name,
+ 			 const void *value, size_t size, int flags);
+ ssize_t btrfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
+ 
++/* shasure - trimacl (trim_acl.c) */
++struct trim_acl;
++struct mnt_idmap;
++extern const struct xattr_handler btrfs_xattr_trimacl_access_handler;
++struct trim_acl *btrfs_get_trim_acl(struct mnt_idmap *idmap, struct inode *inode);
++int btrfs_set_trim_acl(struct mnt_idmap *idmap, struct inode *inode,
++		       struct trim_acl *acl);
++ssize_t btrfs_get_trim_flags(struct inode *inode, void *buffer, size_t size);
++int btrfs_set_trim_flags(struct inode *inode, const void *value, size_t size,
++			 int flags);
++
+ int btrfs_xattr_security_init(struct btrfs_trans_handle *trans,
+ 				     struct inode *inode, struct inode *dir,
+ 				     const struct qstr *qstr);
+diff --git a/fs/ext4/Makefile b/fs/ext4/Makefile
+index 3f9fc0eb8..9e83054bd 100644
+--- a/fs/ext4/Makefile
++++ b/fs/ext4/Makefile
+@@ -19,3 +19,4 @@ ext4-test-objs				+= inode-test.o mballoc-test.o \
+ obj-$(CONFIG_EXT4_KUNIT_TESTS)		+= ext4-test.o
+ ext4-$(CONFIG_FS_VERITY)		+= verity.o
+ ext4-$(CONFIG_FS_ENCRYPTION)		+= crypto.o
++obj-$(CONFIG_FS_TRIM_ACL) += trim_acl.o
+diff --git a/fs/ext4/ext4_jbd2.h b/fs/ext4/ext4_jbd2.h
+index be54e93bd..2fea8af56 100644
+--- a/fs/ext4/ext4_jbd2.h
++++ b/fs/ext4/ext4_jbd2.h
+@@ -120,7 +120,8 @@
+ #define EXT4_HT_MOVE_EXTENTS     9
+ #define EXT4_HT_XATTR           10
+ #define EXT4_HT_EXT_CONVERT     11
+-#define EXT4_HT_MAX             12
++#define EXT4_HT_TRIM_ACL       12  /* fnOS trimacl */
++#define EXT4_HT_MAX             13
+ 
+ int
+ ext4_mark_iloc_dirty(handle_t *handle,
+diff --git a/fs/ext4/xattr.c b/fs/ext4/xattr.c
+index 5c310747b..b59df4817 100644
+--- a/fs/ext4/xattr.c
++++ b/fs/ext4/xattr.c
+@@ -59,6 +59,7 @@
+ #include <linux/iversion.h>
+ #include "ext4_jbd2.h"
+ #include "ext4.h"
++#include <linux/trim_acl.h>
+ #include "xattr.h"
+ #include "acl.h"
+ 
+@@ -105,6 +106,8 @@ const struct xattr_handler * const ext4_xattr_handlers[] = {
+ 	&ext4_xattr_security_handler,
+ #endif
+ 	&ext4_xattr_hurd_handler,
++	&trim_inode_flags_xattr_handler,
++	&ext4_xattr_trimacl_access_handler,
+ 	NULL
+ };
+ 
+diff --git a/fs/ext4/xattr.h b/fs/ext4/xattr.h
+index 821dc6a50..1514e4091 100644
+--- a/fs/ext4/xattr.h
++++ b/fs/ext4/xattr.h
+@@ -24,6 +24,10 @@
+ #define EXT4_XATTR_INDEX_SECURITY	        6
+ #define EXT4_XATTR_INDEX_SYSTEM			7
+ #define EXT4_XATTR_INDEX_RICHACL		8
++
++/* fnOS trimacl xattr namespaces */
++#define EXT4_XATTR_INDEX_TRIM_ACL	100
++#define EXT4_XATTR_INDEX_TRIM_FLAGS	101
+ #define EXT4_XATTR_INDEX_ENCRYPTION		9
+ #define EXT4_XATTR_INDEX_HURD			10 /* Reserved for Hurd */
+ 
+@@ -229,3 +233,6 @@ static inline void ext4_xattr_inode_set_class(struct inode *ea_inode) { }
+ #endif
+ 
+ extern int ext4_get_inode_usage(struct inode *inode, qsize_t *usage);
++
++/* fnOS trimacl */
++extern const struct xattr_handler ext4_xattr_trimacl_access_handler;
+diff --git a/fs/namespace.c b/fs/namespace.c
+index aecd05ac0..0c5008d05 100644
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -34,6 +34,7 @@
+ #include <linux/mnt_idmapping.h>
+ #include <linux/pidfs.h>
+ #include <linux/nstree.h>
++#include <linux/trimvfs.h>
+ 
+ #include "pnode.h"
+ #include "internal.h"
+@@ -86,6 +87,8 @@ static DECLARE_RWSEM(namespace_sem);
+ static HLIST_HEAD(unmounted);	/* protected by namespace_sem */
+ static LIST_HEAD(ex_mountpoints); /* protected by namespace_sem */
+ static struct mnt_namespace *emptied_ns; /* protected by namespace_sem */
++/* 保护 super_block 的 vol_type/vol_path/vol_mountpoint (fnOS 卷挂载记录) */
++static DEFINE_RWLOCK(trim_mounts_rwlock);
+ 
+ static inline void namespace_lock(void);
+ static void namespace_unlock(void);
+@@ -2092,15 +2095,34 @@ static int can_umount(const struct path *path, int flags)
+ 	return 0;
+ }
+ 
++/* fnOS: 卸载成功后清掉 sb 上的卷挂载记录(只清挂在这个挂载点上的那份) */
++static void trim_mounts_delete(struct super_block *sb, struct dentry *mountpoint)
++{
++	write_lock(&trim_mounts_rwlock);
++	if (sb->vol_mountpoint != mountpoint) {
++		write_unlock(&trim_mounts_rwlock);
++	} else {
++		sb->vol_type = 0;
++		sb->vol_path[0] = '\0';
++		sb->vol_mountpoint = NULL;
++		write_unlock(&trim_mounts_rwlock);
++		printk(KERN_INFO "[trim-mounts-hash]trim_mounts_delete: %p\n", sb);
++	}
++}
++
+ // caller is responsible for flags being sane
+ int path_umount(const struct path *path, int flags)
+ {
+ 	struct mount *mnt = real_mount(path->mnt);
++	struct dentry *mountpoint = mnt->mnt_mountpoint;
++	struct super_block *sb = mnt->mnt.mnt_sb;
+ 	int ret;
+ 
+ 	ret = can_umount(path, flags);
+ 	if (!ret)
+ 		ret = do_umount(mnt, flags);
++	if (!ret)
++		trim_mounts_delete(sb, mountpoint);
+ 
+ 	/* we mustn't call path_put() as that would clear mnt_expiry_mark */
+ 	dput(path->dentry);
+@@ -2484,6 +2506,26 @@ struct vfsmount *clone_private_mount(const struct path *path)
+ }
+ EXPORT_SYMBOL_GPL(clone_private_mount);
+ 
++/*
++ * 查 sb 挂载时记下的卷类型; 是卷本身(类型 1)时把卷 ID 拷进 vol_id,
++ * 否则 vol_id 置空串。vol_id 可以为 NULL。
++ */
++unsigned int trim_mounts_query_by_sb(struct super_block *sb, char *vol_id)
++{
++	unsigned int vol_type;
++
++	read_lock(&trim_mounts_rwlock);
++	vol_type = sb->vol_type;
++	if (vol_id) {
++		if (vol_type == 1)
++			strscpy(vol_id, sb->vol_path, sizeof(sb->vol_path));
++		else
++			vol_id[0] = '\0';
++	}
++	read_unlock(&trim_mounts_rwlock);
++	return vol_type;
++}
++
+ static void lock_mnt_tree(struct mount *mnt)
+ {
+ 	struct mount *p;
+@@ -3932,6 +3974,60 @@ static int do_new_mount_fc(struct fs_context *fc, const struct path *mountpoint,
+ 	return error;
+ }
+ 
++/*
++ * fnOS: 新挂载的文件系统如果挂在卷(/volN)上, 在它的 super_block 里记下
++ * 卷类型、卷 ID 和挂载点。先找"顶层挂载点": 挂载点所在的挂载本身就挂在
++ * 根上时就是挂载点本身, 否则沿 mnt_parent 往上找到挂在根上的那一层的
++ * 挂载点。这种嵌套在卷里的挂载, 卷本身(类型 1)记成 0xffff。
++ */
++static void trim_mounts_insert(struct super_block *sb, const struct path *path,
++			       const char *fstype)
++{
++	struct mount *m = real_mount(path->mnt);
++	struct dentry *top;
++	bool nested = false;
++
++	read_seqlock_excl(&mount_lock);
++	if (!strcmp(m->mnt_mountpoint->d_name.name, "/")) {
++		top = dget(path->dentry);
++	} else {
++		while (strcmp(m->mnt_parent->mnt_mountpoint->d_name.name, "/"))
++			m = m->mnt_parent;
++		top = dget(m->mnt_mountpoint);
++		nested = true;
++	}
++	read_sequnlock_excl(&mount_lock);
++
++	printk(KERN_INFO "[trim-mounts-hash]'%s'[%p]'s top mountpoint dentry: %s, fstype: %s\n",
++	       path->dentry->d_name.name, path->dentry, top->d_name.name, fstype);
++
++	write_lock(&trim_mounts_rwlock);
++	if (sb->vol_type) {
++		printk(KERN_ERR "[trim-mounts-hash]trim_mounts_insert error: %p - %s, already exists.\n",
++		       sb, top->d_name.name);
++	} else {
++		char vol_id[32] = {};
++		unsigned int type = is_mount_on_vol_d(top, vol_id);
++
++		if (nested && type == 1)
++			type = 0xffff;
++		printk(KERN_INFO "[trim-mounts-hash]dentry '%s' type: %x\n",
++		       top->d_name.name, type);
++		if (type) {
++			if (type == 1)
++				strscpy(sb->vol_path, vol_id);
++			else
++				sb->vol_path[0] = '\0';
++			sb->vol_type = type;
++			sb->vol_mountpoint = path->dentry;
++			printk(KERN_INFO "[trim-mounts-hash]trim_mounts_insert: %p - %s, type=%x\n",
++			       sb, path->dentry->d_name.name, type);
++		}
++	}
++	write_unlock(&trim_mounts_rwlock);
++	dput(top);
++}
++
+ /*
+  * create a new mount for userspace and request it to be added into the
+  * namespace's tree
+@@ -3984,6 +4080,8 @@ static int do_new_mount(const struct path *path, const char *fstype,
+ 		err = -EPERM;
+ 	if (!err)
+ 		err = do_new_mount_fc(fc, path, mnt_flags);
++	if (!err && strcmp(fstype, "overlay"))
++		trim_mounts_insert(fc->root->d_sb, path, fstype);
+ 
+ 	put_fs_context(fc);
+ 	return err;
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+index 5b3a100ab..59ccf831c 100644
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -70,6 +70,8 @@ struct fsnotify_mark_connector;
+ struct fs_context;
+ struct fs_parameter_spec;
+ struct file_kattr;
++struct trim_acl;
++struct trim_access_t;
+ struct iomap_iter;
+ struct iomap;
+ struct delegated_inode;
+@@ -96,9 +98,20 @@ typedef int (dio_iodone_t)(struct kiocb *iocb, loff_t offset,
+ #define MAY_APPEND		0x00000008
+ #define MAY_ACCESS		0x00000010
+ #define MAY_OPEN		0x00000020
+-#define MAY_CHDIR		0x00000040
+-/* called from RCU mode, don't block */
+-#define MAY_NOT_BLOCK		0x00000080
++
++/* fnOS trimacl permission bits (0x40 .. 0x4000) */
++#define MAY_READ_EXT_ATTR	0x00000040
++#define MAY_READ_PERMISSION	0x00000080	/* read acl-xattr */
++#define MAY_READ_ATTR		0x00000100
++#define MAY_WRITE_ATTR		0x00000200
++#define MAY_WRITE_EXT_ATTR	0x00000400
++#define MAY_WRITE_PERMISSION	0x00000800	/* write acl-xattr */
++#define MAY_DEL			0x00001000
++#define MAY_DEL_CHILD		0x00002000
++#define MAY_GET_OWNER_SHIP	0x00004000
++
++#define MAY_CHDIR		0x00010000
++#define MAY_NOT_BLOCK		0x00020000 /* called from RCU mode, don't block */
+ 
+ /*
+  * flags in file.f_mode.  Note that FMODE_READ and FMODE_WRITE must correspond
+@@ -871,6 +884,12 @@ struct inode {
+ #endif
+ 
+ 	void			*i_private; /* fs or device private pointer */
++
++	/* fnOS trimacl: per-inode authority state */
++	struct trim_acl		*i_trim_acl;
++	atomic64_t		i_trim_flags;
++	unsigned int		i_trim_flags_state;
++	unsigned int		i_trim_flags_generation;
+ } __randomize_layout;
+ 
+ /*
+@@ -2041,6 +2060,25 @@ struct inode_operations {
+ 			    struct dentry *dentry, struct file_kattr *fa);
+ 	int (*fileattr_get)(struct dentry *dentry, struct file_kattr *fa);
+ 	struct offset_ctx *(*get_offset_ctx)(struct inode *inode);
++
++	/* fnOS trimacl hooks (reversed from the vendor kernel) */
++	int (*is_trimacl)(struct dentry *dentry);
++	struct trim_acl *(*get_trim_acl)(const struct mnt_idmap *, struct inode *);
++	int (*set_trim_acl)(const struct mnt_idmap *, struct inode *, struct trim_acl *);
++	int (*trim_permission)(const struct mnt_idmap *, struct dentry *, int);
++	int (*trim_may_delete)(const struct mnt_idmap *, struct dentry *, struct inode *);
++	int (*trim_acl_to_mode)(const struct mnt_idmap *, struct dentry *, struct kstat *);
++	int (*get_trimacl_xattr_all)(const struct mnt_idmap *idmap, struct dentry *dentry,
++				     unsigned flags, void __user *buffer, size_t buffer_size);
++	int (*trim_access)(const struct mnt_idmap *idmap, struct dentry *dentry,
++			   int mode, struct trim_access_t *ta);
++	int (*trim_access_delete)(const struct mnt_idmap *idmap, struct dentry *dentry,
++				  struct trim_access_t *ta);
++	int (*get_permission)(const struct mnt_idmap *idmap, struct dentry *dentry,
++			      struct trim_access_t *ta);
++	ssize_t (*get_trim_flags)(struct inode *inode, void *buffer, size_t size);
++	int (*set_trim_flags)(struct inode *inode, const void *value, size_t size, int flags);
++	/* end fnOS trimacl hooks */
+ } ____cacheline_aligned;
+ 
+ /* Did the driver provide valid mmap hook configuration? */
+diff --git a/include/linux/fs/super_types.h b/include/linux/fs/super_types.h
+index 6ce105fe8..29b60ec41 100644
+--- a/include/linux/fs/super_types.h
++++ b/include/linux/fs/super_types.h
+@@ -294,6 +294,11 @@ struct super_block {
+ 	 */
+ 	atomic_t				s_isw_nr_in_flight;
+ #endif
++
++	/* fnOS trimacl: volume identity for this superblock */
++	char				vol_path[32];
++	struct dentry			*vol_mountpoint;
++	unsigned int			vol_type;
+ } __randomize_layout;
+ 
+ /*
